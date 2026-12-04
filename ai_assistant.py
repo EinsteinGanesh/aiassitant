@@ -1223,6 +1223,30 @@ def get_autoplay_suggestions(current_title, current_artist, count=5, metadata=No
     return suggestions
 
 
+def _format_mmss(total_seconds):
+    """Format seconds as MM:SS for the ESP32 OLED timer."""
+    secs = max(0, int(total_seconds or 0))
+    return f"{secs // 60:02d}:{secs % 60:02d}"
+
+
+def _format_oled_song_name(title, artist=""):
+    """Format song title (+ artist) to fit cleanly on the ESP32 128x64 OLED above y=45."""
+    clean_title = html.unescape(title or "").strip()
+    clean_title = re.sub(r"\s*[\(\[]From\s+.*?[\)\]]", "", clean_title, flags=re.IGNORECASE).strip()
+    clean_artist = html.unescape(artist or "").strip()
+    if clean_artist and clean_artist.lower() != "unknown":
+        first_artist = clean_artist.split(",")[0].strip()
+        label = f"{clean_title} - {first_artist}"
+    else:
+        label = clean_title
+    # SSD1306 default font supports printable ASCII; collapse whitespace and cap at 50 chars
+    ascii_label = label.encode("ascii", "ignore").decode("ascii")
+    ascii_label = re.sub(r"\s+", " ", ascii_label).strip() or "Playing Song"
+    if len(ascii_label) > 50:
+        ascii_label = ascii_label[:47].rstrip() + "..."
+    return ascii_label
+
+
 # --- 5. Audio Streaming Tasks ---
 async def stream_music_task():
     global is_music_playing, music_wf, global_volume, auto_play_next, last_song_metadata
@@ -1230,6 +1254,8 @@ async def stream_music_task():
 
     audio_start_time = 0
     audio_frames_sent = 0
+    total_secs = 0
+    last_sent_sec = -1
 
     while True:
         if is_music_playing:
@@ -1237,6 +1263,9 @@ async def stream_music_task():
                 try:
                     music_wf = wave.open("current_song.wav", "rb")
                     audio_start_time, audio_frames_sent = time.time(), 0
+                    total_secs = int(round(music_wf.getnframes() / 16000.0))
+                    last_sent_sec = 0
+                    update_esp32_screen(f"TIM:00:00/{_format_mmss(total_secs)}")
                 except Exception as e:
                     print(f"❌ Failed to open WAV: {e}")
                     music_wf, is_music_playing = None, False
@@ -1247,6 +1276,9 @@ async def stream_music_task():
                     # Song finished
                     music_wf.close()
                     music_wf, is_music_playing = None, False
+                    total_secs = 0
+                    last_sent_sec = -1
+                    update_esp32_screen("TIM:00:00/00:00")
                     update_esp32_screen("IDL")
 
                     # Clean up current song file
@@ -1266,6 +1298,10 @@ async def stream_music_task():
                     if active_websocket:
                         tx_queue.put_nowait(np_chunk.tobytes())
                     audio_frames_sent += 512
+                    elapsed_secs = int(audio_frames_sent // 16000)
+                    if elapsed_secs != last_sent_sec:
+                        last_sent_sec = elapsed_secs
+                        update_esp32_screen(f"TIM:{_format_mmss(elapsed_secs)}/{_format_mmss(total_secs)}")
                     sleep_delay = (audio_frames_sent / 16000.0) - (time.time() - audio_start_time)
                     await asyncio.sleep(max(sleep_delay, 0.001))
                     continue
@@ -1768,11 +1804,16 @@ async def main():
 
                 result = await asyncio.to_thread(download_youtube_music_song, query, is_autoplay)
                 if result and result[0]:
-                    is_music_playing = True
                     last_song_title = result[1]
                     last_song_metadata = result[2] if len(result) > 2 else {}
+                    oled_name = _format_oled_song_name(last_song_title, last_song_metadata.get("artist", ""))
+                    dur_secs = int(last_song_metadata.get("duration") or 0)
                     print(f"▶️ Now Playing: {last_song_title}")
+                    update_esp32_screen(f"SNG:{oled_name}")
+                    if dur_secs > 0:
+                        update_esp32_screen(f"TIM:00:00/{_format_mmss(dur_secs)}")
                     update_esp32_screen("MUS")
+                    is_music_playing = True
                     if autoplay_enabled and music_queue.empty():
                         asyncio.create_task(prefetch_autoplay_songs())
                 else:
@@ -1795,6 +1836,9 @@ async def main():
             elif btn_triggered == "BTN_MAIN":
                 if music_wf:
                     is_music_playing = not is_music_playing
+                    if is_music_playing and last_song_title:
+                        oled_name = _format_oled_song_name(last_song_title, last_song_metadata.get("artist", ""))
+                        update_esp32_screen(f"SNG:{oled_name}")
                     update_esp32_screen("MUS" if is_music_playing else "PAU")
                 else:
                     wake_triggered = True
