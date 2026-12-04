@@ -345,6 +345,7 @@ AUDIUS_API_BASE = os.environ.get("AUDIUS_API_URL", "https://api.audius.co").rstr
 _yt_cookies_invalid = False
 _spotify_token_cache = {"token": None, "expires_at": 0.0}
 _recent_song_titles = []
+_recent_album_ids = []
 _next_is_autoplay = False
 
 # Pure-Python DES-ECB tables for decoding official JioSaavn encrypted_media_url
@@ -489,15 +490,35 @@ def _convert_to_esp32_wav(input_path, output_path="current_song.wav", timeout=20
     return os.path.exists(output_path) and os.path.getsize(output_path) > 10000
 
 
-def _record_recent_song(title):
-    clean = (title or "").strip().lower()
-    if not clean:
-        return
-    if clean in _recent_song_titles:
-        _recent_song_titles.remove(clean)
-    _recent_song_titles.append(clean)
-    if len(_recent_song_titles) > 15:
-        _recent_song_titles.pop(0)
+def _normalize_song_base(title):
+    """Strip '(From ...)' / '[...]' suffixes to prevent compilation duplicates in autoplay."""
+    t = re.sub(r"\s*[\(\[].*?[\)\]]", "", (title or "")).strip().lower()
+    return re.sub(r"\s+", " ", t)
+
+
+def _normalize_album_name(album_name):
+    """Extract movie/album base name so singles like 'Song (From \"Jailer 2\")' match 'Jailer 2'."""
+    raw = (album_name or "").strip().lower()
+    m = re.search(r'\(from\s+["\']?([^"\'\)]+)["\']?\)', raw)
+    if m:
+        raw = m.group(1).strip()
+    return re.sub(r"\s+", " ", raw)
+
+
+def _record_recent_song(title, album_id=""):
+    clean = _normalize_song_base(title)
+    if clean:
+        if clean in _recent_song_titles:
+            _recent_song_titles.remove(clean)
+        _recent_song_titles.append(clean)
+        if len(_recent_song_titles) > 15:
+            _recent_song_titles.pop(0)
+    if album_id:
+        if album_id in _recent_album_ids:
+            _recent_album_ids.remove(album_id)
+        _recent_album_ids.append(album_id)
+        if len(_recent_album_ids) > 8:
+            _recent_album_ids.pop(0)
 
 
 def _get_spotify_access_token():
@@ -754,7 +775,7 @@ def download_jiosaavn_fallback(query, tamil_only=False):
                         "duration": duration,
                         "source": "jiosaavn",
                     }
-                    _record_recent_song(title)
+                    _record_recent_song(title, song.get("album_id", ""))
                     print(f"✅ Ready (JioSaavn): {title} ({os.path.getsize('current_song.wav')} bytes)")
                     return "current_song.wav", title, metadata
             except Exception as e:
@@ -1073,73 +1094,131 @@ def download_youtube_music_song(query, tamil_only=False):
     return None, None, None
 
 
+def _gemini_similar_tamil_songs(current_title, current_artist, current_album="", count=6):
+    """Use Gemini to suggest similar Tamil songs (same music director, genre, mood) from OTHER movies/albums."""
+    if not current_title:
+        return []
+    recent_list = ", ".join(_recent_song_titles[-8:])
+    prompt = (
+        f"The user is listening to the Tamil song '{current_title}'"
+        + (f" by '{current_artist}'" if current_artist and current_artist != "Unknown" else "")
+        + (f" from the movie/album '{current_album}'" if current_album else "")
+        + ".\n"
+        f"Suggest {count} similar Tamil songs from DIFFERENT Tamil movies or independent albums "
+        f"(NEVER suggest any song from '{current_album}' or these recent songs: [{recent_list}]).\n"
+        "Match the same music director, genre, tempo, vibe, and era.\n"
+        "Reply ONLY with one song per line in Romanized English spelling as: Song Name - Artist"
+    )
+    for model_id in ("gemini-2.5-flash", "gemini-3-flash-preview"):
+        try:
+            resp = client.models.generate_content(model=model_id, contents=prompt)
+            lines = []
+            for raw in (resp.text or "").splitlines():
+                cleaned = re.sub(r"^\s*(?:\d+[\.\)]\s*|[-*•]\s*)", "", raw).strip()
+                if cleaned and len(cleaned) > 2:
+                    lines.append(cleaned)
+            if lines:
+                return lines[:count]
+        except Exception:
+            continue
+    return []
+
+
 def get_autoplay_suggestions(current_title, current_artist, count=5, metadata=None):
     """
-    Get related Tamil-only autoplay suggestions for the currently playing song.
-    Order: same Tamil movie/album -> same artist's Tamil songs -> Tamil hit search.
-    Strictly excludes Hindi, Telugu, Malayalam, Kannada, and non-Tamil tracks.
+    Get similar Tamil-only autoplay suggestions matching music director, genre, and vibe
+    while avoiding songs from the same movie/album.
     """
     meta = metadata or {}
-    album_id = meta.get("album_id", "")
-    artist_id = meta.get("artist_id", "")
+    current_album_id = (meta.get("album_id") or "").strip()
+    current_album = _normalize_album_name(meta.get("album") or "")
+    artist_id = (meta.get("artist_id") or "").strip()
     suggestions = []
     seen_titles = set(_recent_song_titles)
     if current_title:
-        seen_titles.add(current_title.strip().lower())
+        seen_titles.add(_normalize_song_base(current_title))
+    blocked_albums = set(_recent_album_ids)
+    if current_album_id:
+        blocked_albums.add(current_album_id)
+    blocked_album_names = {current_album} if current_album else set()
 
     clean_artist = "" if not current_artist or current_artist == "Unknown" else current_artist.split(",")[0].strip()
 
-    def add_if_tamil(parsed):
+    def add_if_similar_tamil(parsed, allow_recent_album=False):
         if not parsed:
             return False
         if parsed.get("language") != "tamil":
             return False
         title = (parsed.get("name") or "").strip()
-        if not title or title.lower() in seen_titles:
+        base_title = _normalize_song_base(title)
+        if not base_title or base_title in seen_titles:
             return False
-        # Skip short announcement teasers/skits when building music autoplay
+        parsed_album_id = (parsed.get("album_id") or "").strip()
+        parsed_album = _normalize_album_name(parsed.get("album") or "")
+        # Never loop songs from the same movie/album
+        if current_album_id and parsed_album_id == current_album_id:
+            return False
+        if current_album and parsed_album and parsed_album == current_album:
+            return False
+        if not allow_recent_album:
+            if parsed_album_id and parsed_album_id in blocked_albums:
+                return False
+            if parsed_album and parsed_album in blocked_album_names:
+                return False
         if parsed.get("duration") and parsed["duration"] < 90:
             return False
-        seen_titles.add(title.lower())
+        seen_titles.add(base_title)
+        if parsed_album_id:
+            blocked_albums.add(parsed_album_id)
+        if parsed_album:
+            blocked_album_names.add(parsed_album)
         suggestions.append({
             "title": title,
             "artist": parsed.get("artist", "Unknown"),
             "song_id": parsed.get("id", ""),
-            "album_id": parsed.get("album_id", ""),
+            "album": parsed.get("album", ""),
+            "album_id": parsed_album_id,
             "artist_id": parsed.get("artist_id", ""),
             "duration": parsed.get("duration", 0),
             "language": "tamil",
         })
         return len(suggestions) >= count
 
-    # 1. Related Tamil songs from the same movie/album
-    if album_id:
-        try:
-            r = requests.get(f"{JIOSAAVN_API_BASE}/api/albums", params={"id": album_id}, timeout=6)
-            if r.status_code == 200:
-                for s in (r.json().get("data") or {}).get("songs") or []:
-                    if add_if_tamil(_parse_sumit_song(s)):
-                        return suggestions
-        except Exception as e:
-            print(f"⚠️ Album related songs skipped: {e}")
-
-    # 2. Related Tamil songs from the same music director / singer
-    if artist_id:
-        try:
-            r = requests.get(f"{JIOSAAVN_API_BASE}/api/artists/{artist_id}/songs", params={"page": 0}, timeout=6)
-            if r.status_code == 200:
-                for s in (r.json().get("data") or {}).get("songs") or []:
-                    if add_if_tamil(_parse_sumit_song(s)):
-                        return suggestions
-        except Exception as e:
-            print(f"⚠️ Artist related songs skipped: {e}")
-
-    # 3. Search fallback strictly filtered to language == 'tamil'
-    tamil_queries = [q for q in [f"{clean_artist} tamil" if clean_artist else "", f"{current_title} tamil", "tamil hit songs"] if q]
-    for sq in tamil_queries:
-        for parsed in search_jiosaavn_songs(sq, limit=10, tamil_only=True):
-            if add_if_tamil(parsed):
+    # 1. Gemini similarity recommendations (same music director / genre / mood, different movies)
+    gemini_recs = _gemini_similar_tamil_songs(
+        current_title,
+        current_artist,
+        meta.get("album", ""),
+        count=count + 4,
+    )
+    for rec in gemini_recs:
+        search_q = rec.replace(" - ", " ").strip()
+        for parsed in search_jiosaavn_songs(search_q, limit=4, tamil_only=True):
+            if add_if_similar_tamil(parsed):
                 return suggestions
+            # Only take top match per Gemini recommendation to preserve variety
+            if parsed.get("language") == "tamil" and parsed.get("album_id") != current_album_id:
+                break
+
+    # 2. Same music director / singer's Tamil songs from DIFFERENT albums
+    if artist_id:
+        for page in (0, 1):
+            try:
+                r = requests.get(f"{JIOSAAVN_API_BASE}/api/artists/{artist_id}/songs", params={"page": page}, timeout=6)
+                if r.status_code == 200:
+                    for s in (r.json().get("data") or {}).get("songs") or []:
+                        if add_if_similar_tamil(_parse_sumit_song(s)):
+                            return suggestions
+            except Exception as e:
+                print(f"⚠️ Artist related songs skipped (page {page}): {e}")
+
+    # 3. Search fallback strictly filtered to language == 'tamil' and different movie/album
+    tamil_queries = [q for q in [f"{clean_artist} tamil hits" if clean_artist else "", f"{current_title} similar tamil", "tamil hit songs"] if q]
+    for allow_repeat_album in (False, True):
+        for sq in tamil_queries:
+            for parsed in search_jiosaavn_songs(sq, limit=12, tamil_only=True):
+                if add_if_similar_tamil(parsed, allow_recent_album=allow_repeat_album):
+                    return suggestions
 
     return suggestions
 
@@ -1177,8 +1256,8 @@ async def stream_music_task():
                     # Trigger autoplay if enabled
                     if autoplay_enabled and last_song_metadata:
                         auto_play_next = True
-                        # Pre-fetch next song suggestions
-                        asyncio.create_task(prefetch_autoplay_songs())
+                        if music_queue.empty():
+                            asyncio.create_task(prefetch_autoplay_songs())
                 else:
                     np_chunk = np.clip(
                         np.frombuffer(chunk, dtype=np.int16).astype(np.float32) * global_volume,
@@ -1694,6 +1773,8 @@ async def main():
                     last_song_metadata = result[2] if len(result) > 2 else {}
                     print(f"▶️ Now Playing: {last_song_title}")
                     update_esp32_screen("MUS")
+                    if autoplay_enabled and music_queue.empty():
+                        asyncio.create_task(prefetch_autoplay_songs())
                 else:
                     update_esp32_screen("IDL")
 
